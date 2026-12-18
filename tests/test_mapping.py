@@ -44,13 +44,19 @@ def test_sn2_swaps_one_bond_for_another():
 def test_pericyclic_array_tracks_closed_ring():
     from rxpath.mapping import _pericyclic_array
 
-    # Two changing links plus four unchanged links form a synthetic six-node ring.
+    # Two changing links plus four unchanged links form a synthetic six-node simple cycle.
     mechanism = Mechanism([], frozenset({(2, 3)}), frozenset({(0, 1)}))
     bonds = {(0, 1), (1, 4), (4, 5), (5, 2), (2, 3), (3, 0)}
     assert _pericyclic_array(mechanism, bonds) == 6
 
     mechanism = Mechanism([], frozenset({(0, 2)}), frozenset({(0, 1)}))
     assert _pericyclic_array(mechanism, {(0, 1)}) == 0
+
+    # Walks that revisit a vertex (figure-8 or sequential 1,2-H shifts) are not simple cycles.
+    figure_eight = Mechanism([], frozenset({(0, 1), (2, 3)}), frozenset())
+    assert _pericyclic_array(figure_eight, {(0, 2), (1, 2), (2, 4), (4, 3)}) == 0
+    sequential_shifts = Mechanism([], frozenset({(1, 3), (2, 4)}), frozenset({(0, 3), (1, 4)}))
+    assert _pericyclic_array(sequential_shifts, {(0, 1), (1, 2), (0, 3), (1, 4)}) == 0
 
 
 @pytest.mark.parametrize(
@@ -65,9 +71,26 @@ def test_mapper_prefers_six_atom_array(reactant, product, breaking):
 
 
 def test_bond_and_proton_transfer():
-    rea, mech, _ = react(["CC(=O)OCC", "O"], ["CC(=O)O", "OCC"])
-    assert elements(rea, mech.breaking) == [("C", "O"), ("H", "O")]
-    assert elements(rea, mech.forming) == [("C", "O"), ("H", "O")]
+    # Ester/lactone hydrolysis and Fischer esterification cleave the acyl C-O bond, not the alkyl C-O bond.
+    for reactants, products in (
+        (["CC(=O)OCC", "O"], ["CC(=O)O", "OCC"]),
+        (["CC(=O)OC", "O"], ["CC(=O)O", "CO"]),
+        (["O=C1CCCO1", "O"], ["O=C(O)CCCO"]),
+        (["CC(=O)O", "CO"], ["CC(=O)OC", "O"]),
+    ):
+        rea, mech, _ = react(reactants, products)
+        assert elements(rea, mech.breaking) == [("C", "O"), ("H", "O")]
+        assert elements(rea, mech.forming) == [("C", "O"), ("H", "O")]
+        assert any(
+            rea.GetAtomWithIdx(c).GetAtomicNum() == 6
+            and rea.GetAtomWithIdx(o).GetAtomicNum() == 8
+            and any(
+                nb.GetAtomicNum() == 8 and rea.GetBondBetweenAtoms(c, nb.GetIdx()).GetBondTypeAsDouble() == 2
+                for nb in rea.GetAtomWithIdx(c).GetNeighbors()
+            )
+            for pair in mech.breaking
+            for c, o in (pair, pair[::-1])
+        ), (reactants, products)
 
 
 @pytest.mark.parametrize(
@@ -654,3 +677,181 @@ def test_relay_preserves_a_protonated_donor_configuration():
     for atom in product.GetAtoms():
         atom.SetAtomMapNum(0)
     assert rxembed.cxsmiles(product) == rxembed.cxsmiles(expected)
+
+
+def test_min_edits_finds_unimolecular_degenerate_rearrangements():
+    # Propene [1,3]-H shift: 1 distinct 2-edit mechanism; default min_edits=0 gives identity (0 edits).
+    rea, pro = parse_smiles("C=CC"), parse_smiles("C=CC")
+    zero, _ = map_reaction(rea, pro)
+    assert not zero.changing
+    chosen, tied = map_reaction(rea, pro, min_edits=1)
+    assert len(chosen.changing) == 2
+    assert len(distinct_mechanisms(rea, tied)) == 1
+    assert elements(rea, chosen.forming) == [("C", "H")]
+    assert elements(rea, chosen.breaking) == [("C", "H")]
+
+    # 1,5-hexadiene degenerate Cope rearrangement: 2 distinct 2-edit mechanisms, [3,3] Cope first.
+    cope_rea, cope_pro = parse_smiles("C=CCCC=C"), parse_smiles("C=CCCC=C")
+    cope, cope_tied = map_reaction(cope_rea, cope_pro, min_edits=1)
+    assert len(cope.changing) == 2
+    assert len(distinct_mechanisms(cope_rea, cope_tied)) == 2
+    assert cope.forming == {(0, 5)}
+    assert cope.breaking == {(2, 3)}
+
+    # Carboxylic acid 1,3-proton shift: 2 edits beats 4-edit H-swaps.
+    acid_rea, acid_pro = parse_smiles("CC(=O)O"), parse_smiles("CC(=O)O")
+    acid, acid_tied = map_reaction(acid_rea, acid_pro, min_edits=1)
+    assert len(acid.changing) == 2
+    assert len(distinct_mechanisms(acid_rea, acid_tied)) == 1
+    assert elements(acid_rea, acid.forming) == [("H", "O")]
+
+
+def test_min_edits_finds_bimolecular_h_exchanges_invariant_to_atom_order():
+    # Pure folded H-swap: water dimer exchanges O-H protons (4 edits, 1 distinct mechanism).
+    water_rea, water_pro = parse_smiles("O.O"), parse_smiles("O.O")
+    water, water_tied = map_reaction(water_rea, water_pro, min_edits=1)
+    assert len(water.changing) == 4
+    assert len(distinct_mechanisms(water_rea, water_tied)) == 1
+    assert elements(water_rea, water.forming) == [("H", "O"), ("H", "O")]
+
+    # Aminoborane dimer: 5 distinct 4-edit exchanges (B-H/B-H, N-H/N-H, inter/intra B-H/N-H, B-N/B-N).
+    bn_rea, bn_pro = parse_smiles("BN.BN"), parse_smiles("BN.BN")
+    expected_keys = None
+    for seed in range(4):
+        rng = np.random.default_rng(seed)
+        r_shuf = Chem.RenumberAtoms(bn_rea, [int(i) for i in rng.permutation(bn_rea.GetNumAtoms())])
+        p_shuf = Chem.RenumberAtoms(bn_pro, [int(i) for i in rng.permutation(bn_pro.GetNumAtoms())])
+        chosen, tied = map_reaction(r_shuf, p_shuf, min_edits=1)
+        assert len(chosen.changing) == 4
+        distinct = distinct_mechanisms(r_shuf, tied)
+        keys = {mapping._mechanism_key(r_shuf, mech) for mech in distinct}
+        assert len(keys) == 5
+        if expected_keys is None:
+            expected_keys = keys
+        else:
+            assert keys == expected_keys
+
+    # Mixed Case 1 (heavy H-count change) + Case 2 (pure H-swap) at 4 edits: H2CO + MeOH.
+    mix_rea, mix_pro = parse_smiles("C=O.CO"), parse_smiles("C=O.CO")
+    mix, mix_tied = map_reaction(mix_rea, mix_pro, min_edits=1)
+    assert len(mix.changing) == 4
+    assert len(distinct_mechanisms(mix_rea, mix_tied)) == 5
+
+
+def test_min_edits_handles_unfolded_hydrogens_and_higher_floors():
+    # Non-terminal H2 + H2 sigma-bond metathesis (fold=False).
+    h2_rea, h2_pro = parse_smiles("[H][H].[H][H]"), parse_smiles("[H][H].[H][H]")
+    h2, h2_tied = map_reaction(h2_rea, h2_pro, min_edits=1)
+    assert len(h2.changing) == 4
+    assert len(distinct_mechanisms(h2_rea, h2_tied)) == 1
+
+    # Isotopically labelled water exchange (fold=False due to deuterium).
+    d_rea, d_pro = parse_smiles("[2H]O[H].O"), parse_smiles("[2H]O[H].O")
+    d_mech, d_tied = map_reaction(d_rea, d_pro, min_edits=1)
+    assert len(d_mech.changing) == 4
+    assert len(distinct_mechanisms(d_rea, d_tied)) == 2  # H/D exchange and H/H exchange
+
+    # Non-isomorphic SN2 is unaffected by min_edits=1.
+    sn2_rea, sn2_pro = parse_smiles("CBr.[Cl-]"), parse_smiles("CCl.[Br-]")
+    assert map_reaction(sn2_rea, sn2_pro, min_edits=1)[0].changing == map_reaction(sn2_rea, sn2_pro)[0].changing
+
+    # Higher min_edits (> opt0 > 0) unfolds H to find water-relayed proton transfer at 4 edits.
+    pt_rea, pt_pro = parse_smiles("CC(=O)O.[O-]C=O.O"), parse_smiles("CC(=O)[O-].O=CO.O")
+    direct, _ = map_reaction(pt_rea, pt_pro)
+    assert len(direct.changing) == 2
+    relayed, relayed_tied = map_reaction(pt_rea, pt_pro, min_edits=4)
+    assert len(relayed.changing) == 4
+    assert any(
+        len({a for pair in mech.changing for a in pair if pt_rea.GetAtomWithIdx(a).GetAtomicNum() == 8}) == 3
+        for mech in relayed_tied
+    )
+
+
+def test_min_edits_wrappers_and_errors():
+    # Public wrappers map_smiles and mechanisms forward min_edits.
+    (propene,) = mechanisms("C=CC>>C=CC", min_edits=1)
+    assert len(propene["forming"]) == 1
+    assert len(propene["breaking"]) == 1
+    mapped = map_smiles("O.O>>O.O", hydrogens=True, min_edits=1)
+    assert len(mechanisms(mapped)[0]["forming"]) == 2
+
+    # Methane and H2 have no non-zero-edit automorphism.
+    for smiles in ("C", "[H][H]"):
+        mol = parse_smiles(smiles)
+        with pytest.raises(ValueError, match="between 1 and"):
+            map_reaction(mol, mol, min_edits=1)
+
+    # Fully mapped 0-edit reaction violates min_edits=1.
+    pinned = parse_smiles("[O:1]([H:2])[H:3]")
+    with pytest.raises(ValueError, match="fewer than min_edits=1"):
+        map_reaction(pinned, pinned, min_edits=1)
+
+    # Invalid min_edits values and bounds above the search ceiling are refused clearly.
+    water = parse_smiles("O.O")
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="min_edits"):
+            map_reaction(water, water, min_edits=bad)
+    with pytest.raises(ValueError, match="exceeds the search ceiling"):
+        map_reaction(water, water, min_edits=13)
+
+
+def test_rank_prefers_intermolecular_concerted_metal_and_six_membered_rings():
+    from rxpath.mapping import _pericyclic_array, bond_set
+
+    # Six-membered aldol (O-H transfer) ranks ahead of strained four-membered C-H transfer.
+    aldol_rea, aldol_pro = parse_smiles("C=CO.C=O"), parse_smiles("O=CCCO")
+    aldol, _ = map_reaction(aldol_rea, aldol_pro)
+    assert _pericyclic_array(aldol, bond_set(aldol_rea)) == 6
+    assert ("H", "O") in elements(aldol_rea, aldol.breaking)
+
+    # Six-membered retro-ene ranks ahead of four-membered beta-H transfer.
+    ene_rea, ene_pro = parse_smiles("C=CCCC"), parse_smiles("C=C.C=CC")
+    ene, _ = map_reaction(ene_rea, ene_pro)
+    assert _pericyclic_array(ene, bond_set(ene_rea)) == 6
+    assert ("C", "C") in elements(ene_rea, ene.breaking)
+    assert ("C", "H") in elements(ene_rea, ene.forming)
+
+    # Intermolecular exchange beats intramolecular spectator-ignoring swap on homonuclear CC.CC (exercising -touched).
+    eth_rea, eth_pro = parse_smiles("CC.CC"), parse_smiles("CC.CC")
+    eth, _ = map_reaction(eth_rea, eth_pro, min_edits=1)
+    eth_frags = [set(frag) for frag in Chem.GetMolFrags(eth_rea)]
+    assert len({next(i for i, f in enumerate(eth_frags) if a in f) for pair in eth.changing for a in pair}) == 2
+
+    # Metal coordination C-F activation ranks ahead of ligand C-H shift ties.
+    nb_rea = parse_smiles("[Nb+3]1(<-[cH]2ccc(F)c[cH]->12)")
+    nb_pro = parse_smiles("[Nb+5](<-[F-])<-[c-]1ccccc1")
+    nb, _ = map_reaction(nb_rea, nb_pro)
+    assert nb.forming == {(0, 4), (0, 5)}
+    assert nb.breaking == {(0, 1), (0, 7), (4, 5)}
+
+
+def test_rank_preserves_individual_hydrides_when_dihydrogen_binds():
+    reactant = parse_smiles("[H-]->[Os+2](<-[H-])<-[H][BH2-][NH3+]")
+    product = parse_smiles("BN.[H-]->[Os+2]1(<-[H-])<-[H][H]->1")
+    chosen, tied = map_reaction(reactant, product)
+    # Both original hydrides stay individual donors when the B-H and N-H hydrogens pair.
+    assert len(tied) > 1
+    assert {chosen.mapping[2], chosen.mapping[4]} == {0, 2}
+    assert {chosen.mapping[5], chosen.mapping[6]} == {3, 8}
+
+
+def test_untouched_protic_spectator_logs_relay_hint_without_altering_minimum_edits(caplog):
+    # Minimum-edit mapping leaves a spectator water untouched and hints at relay=; relay= routes through it.
+    with caplog.at_level("INFO", logger="rxpath.mapping"):
+        bare = mechanisms("C=CO.O>>CC=O.O")
+    assert len(bare) == 1
+    assert len(bare[0]["forming"]) == 1
+    assert any("O beside a proton transfer; pass relay=" in record.message for record in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level("INFO", logger="rxpath.mapping"):
+        mechanisms("C=CO.O.O>>CC=O.O.O")
+    assert any("O.O beside a proton transfer; pass relay=" in record.message for record in caplog.records)
+
+    relayed = mechanisms("C=CO.O>>CC=O.O", relay="O")
+    assert len(relayed) == 1
+    assert len(relayed[0]["forming"]) == 2
+
+    relayed_two = mechanisms("C=CO.O.O>>CC=O.O.O", relay="O.O")
+    assert len(relayed_two) == 1
+    assert len(relayed_two[0]["forming"]) == 3

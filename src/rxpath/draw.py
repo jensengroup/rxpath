@@ -84,12 +84,17 @@ def draw_mechanisms(
     charge: int | None = None,
     relay: str | None = None,
     relay_map: int | list[int] | tuple[int, ...] | None = None,
+    min_edits: int = 0,
 ) -> Image.Image:
     """Draw the ordered mechanisms with green forming and red breaking bonds.
 
     Relay controls and panel order match mechanisms().
     """
-    entries = list(_mechanism_mols(reaction, product, add_relay, charge=charge, relay=relay, relay_map=relay_map))
+    entries = list(
+        _mechanism_mols(
+            reaction, product, add_relay, charge=charge, relay=relay, relay_map=relay_map, min_edits=min_edits
+        )
+    )
 
     mols, bonds, bond_colours, legends = [], [], [], []
     for i, (rea, _pro, mech) in enumerate(entries):

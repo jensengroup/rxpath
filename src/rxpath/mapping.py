@@ -22,6 +22,7 @@ import networkx as nx
 import numpy as np
 import rxembed
 from rdkit import Chem
+from rxembed.graph import haptic_sites, metal_indices
 
 from rxpath.utils import describe, is_xyz_file, mol_from_xyz
 
@@ -40,8 +41,15 @@ _MAX_CHANGING = 12
 # Changed bonds beyond which `_pericyclic_array`, factorial in them, is not tried.
 _MAX_ARRAY_BONDS = 6
 
-# A six-atom array: the pericyclic shift `_rank` puts first.
+# Longest simple cycle `_pericyclic_array` searches for; `_rank` only distinguishes 5- and 6-membered rings.
+_MAX_ARRAY_RING = 8
+
+# A six-atom array: the pericyclic shift `_rank` puts first (at most three changing bonds = six electrons).
 _HUCKEL_ARRAY = 6
+_PERICYCLIC_MAX_EDITS = 3
+
+# Electronegative heteroatoms whose X-H bond can participate in a protic relay hint.
+_PROTIC_HETEROATOMS = frozenset({7, 8, 9, 15, 16, 17, 35, 53})
 
 # Pauling electronegativity by atomic number (CRC values); He, Ne, Ar and elements past Lr have none.
 _PAULING = [None] + [
@@ -129,33 +137,71 @@ def _adjacency(mol):
 
 
 def _pericyclic_array(mech, rea_bonds):
-    """Return the shortest closed array containing all changing bonds, or zero.
+    """Return the shortest simple cycle (up to `_MAX_ARRAY_RING` atoms) containing all changing bonds, or zero.
 
-    Join changing bonds in every order and orientation along unchanged paths. The first
-    orientation fixes cyclic symmetry. Array size is a graph-based ranking heuristic;
-    bond orders are ignored."""
+    Join changing bonds in every order and orientation along vertex-disjoint unchanged paths. The first
+    orientation fixes cyclic symmetry. Walks that revisit an atom (figure-8s or sequential 1,2-shifts) are
+    excluded. Array size is a graph-based ranking heuristic; bond orders are ignored."""
     changing = sorted(tuple(sorted(pair)) for pair in mech.changing)
     if not changing or len(changing) > _MAX_ARRAY_BONDS:
         return 0
 
     spine = nx.Graph(rea_bonds | {tuple(sorted(pair)) for pair in mech.forming})
     spine.remove_edges_from(changing)  # the connecting runs are unchanged bonds, never changing ones
-    reach = {a: nx.single_source_shortest_path_length(spine, a) for pair in changing for a in pair}
 
     first, rest = changing[0], changing[1:]
     best = 0
+
+    def connect(gaps, idx, used, total):
+        nonlocal best
+        cap = (best - 1) if best else _MAX_ARRAY_RING
+        if total >= cap:
+            return
+        u, v = gaps[idx]
+        if u not in spine or v not in spine:
+            return
+        blocked = used - {u, v}
+        sub = spine.subgraph(node for node in spine if node not in blocked)
+        if idx == len(gaps) - 1:
+            try:
+                run = nx.shortest_path_length(sub, u, v)
+            except nx.NetworkXNoPath:
+                return
+            if total + run <= cap:
+                best = total + run
+            return
+        limit = cap - total - (len(gaps) - 1 - idx)
+        if limit < 1:
+            return
+        for path in nx.all_simple_paths(sub, u, v, cutoff=limit):
+            connect(gaps, idx + 1, used | set(path[1:-1]), total + len(path) - 1)
+
     for order in permutations(rest):
         for flipped in product((False, True), repeat=len(order)):
             walk = [first] + [(b, a) if flip else (a, b) for (a, b), flip in zip(order, flipped, strict=True)]
-            ring = len(walk)
-            for (_, leaving), (arriving, _) in zip(walk, walk[1:] + walk[:1], strict=True):
-                run = reach[leaving].get(arriving)
-                if run is None:
-                    ring = None
-                    break
-                ring += run
-            if ring is not None and (best == 0 or ring < best):
-                best = ring
+            pairs = list(zip(walk, walk[1:] + walk[:1], strict=True))
+            endpoints, valid = set(), True
+            for (_, leaving), (arriving, _) in pairs:
+                if leaving == arriving:
+                    if leaving in endpoints:
+                        valid = False
+                        break
+                    endpoints.add(leaving)
+                else:
+                    if leaving in endpoints or arriving in endpoints:
+                        valid = False
+                        break
+                    endpoints.add(leaving)
+                    endpoints.add(arriving)
+            if not valid:
+                continue
+            gaps = [(leaving, arriving) for (_, leaving), (arriving, _) in pairs if leaving != arriving]
+            if not gaps:
+                ring = len(walk)
+                if ring <= _MAX_ARRAY_RING and (best == 0 or ring < best):
+                    best = ring
+                continue
+            connect(gaps, 0, endpoints, len(walk))
     return best
 
 
@@ -269,18 +315,48 @@ def _with_hydrogens(heavy, rea_h, pro_h):
     return fill(0, 0)
 
 
+def _hydrogen_swaps(rea, pro, rea_bonds, rea_h, base_mapping, *, deduplicate):
+    """Every 4-edit mechanism swapping one terminal hydrogen between two distinct heavy atoms.
+
+    When heavy atoms are mapped with zero bond edits and unchanged hydrogen counts, any non-zero
+    hydrogen rearrangement must move at least two hydrogens between distinct heavy atoms, costing at
+    least four edits; every 4-edit swap differs from the identity only in one swapped pair.
+    """
+    r2p = invert(base_mapping)
+    bearers = [atom for atom, hydrogens in enumerate(rea_h) if hydrogens]
+    swaps = []
+    for index, first in enumerate(bearers):
+        first_h = rea_h[first][0]
+        first_p = r2p[first_h]
+        for second in bearers[index + 1 :]:
+            second_h = rea_h[second][0]
+            second_p = r2p[second_h]
+            mapping = list(base_mapping)
+            mapping[first_p], mapping[second_p] = second_h, first_h
+            pro_bonds = bond_set(pro, order=mapping)
+            forming, breaking = frozenset(pro_bonds - rea_bonds), frozenset(rea_bonds - pro_bonds)
+            swaps.append(Mechanism(mapping, forming, breaking))
+    return distinct_mechanisms(rea, swaps) if deduplicate else swaps
+
+
 def map_reaction(
     rea: Chem.Mol,
     pro: Chem.Mol,
     breaking_bonds: list | None = None,
     forming_bonds: list | None = None,
+    *,
+    min_edits: int = 0,
 ) -> tuple[Mechanism, list[Mechanism]]:
     """Return the best product-to-reactant mapping and every tied mechanism.
 
     Named bonds (reactant indices) edit the reactant the anchors read; the search still minimises bond
-    changes. More than one distinct tied mechanism means connectivity alone is ambiguous: callers select
-    among them or pass atom-mapped SMILES.
+    changes, subject to changing at least `min_edits` bonds (`min_edits=1` skips 0-edit graph
+    isomorphisms to find degenerate self-exchanges and rearrangements). More than one distinct tied
+    mechanism means connectivity alone is ambiguous: callers select among them or pass atom-mapped SMILES.
     """
+    if isinstance(min_edits, bool) or not isinstance(min_edits, Integral) or min_edits < 0:
+        raise ValueError("min_edits must be a non-negative integer")
+    min_edits = int(min_edits)
     n = rea.GetNumAtoms()
     breaking_bonds = _normalise_pairs(breaking_bonds, "breaking_bonds", n)
     forming_bonds = _normalise_pairs(forming_bonds, "forming_bonds", n)
@@ -301,15 +377,19 @@ def map_reaction(
 
     if len(pins) == n:  # fully mapped: one mechanism, no search
         mech = _mechanism(rea, pro, [pins[p] for p in range(n)])
+        if len(mech.changing) < min_edits:
+            raise ValueError(
+                f"The atom-mapped reaction changes {len(mech.changing)} bond(s), fewer than min_edits={min_edits}."
+            )
         return mech, [mech]
 
-    rea_adj, pro_adj = _adjacency(rea), _adjacency(pro)
+    rea_adj_full, pro_adj_full = _adjacency(rea), _adjacency(pro)
     rea_env, pro_env = _environment(rea), _environment(pro)
 
     candidates = [
         sorted(
             (r for r in range(n) if rea_identity[r] == pro_identity[p]),
-            key=lambda r, p=p: (rea_env[r] != pro_env[p], -len(rea_adj[r] & pro_adj[p]), r),
+            key=lambda r, p=p: (rea_env[r] != pro_env[p], -len(rea_adj_full[r] & pro_adj_full[p]), r),
         )
         for p in range(n)
     ]
@@ -317,30 +397,42 @@ def map_reaction(
     # Hydrogens on one atom are interchangeable. When every hydrogen is a plain terminal H on both sides and
     # none is pinned or named, the search places heavy atoms only and a pairing pays |h_product - h_reactant|,
     # exactly the hydrogen bonds it changes. Otherwise hydrogens are searched like any atom.
-    rea_h, pro_h = _terminal_hydrogens(rea), _terminal_hydrogens(pro)
+    rea_h_raw, pro_h_raw = _terminal_hydrogens(rea), _terminal_hydrogens(pro)
     named = set(breaking_bonds or ()) | set(forming_bonds or ())
     fold = (
-        rea_h is not None
-        and pro_h is not None
+        rea_h_raw is not None
+        and pro_h_raw is not None
         and not any(pro_elem[p] == 1 for p in pins)
         and not any(rea_elem[a] == 1 for pair in named for a in pair)
     )
     if fold:
-        atoms = [p for p in range(n) if pro_elem[p] != 1]
-        rea_adj = [{a for a in near if rea_elem[a] != 1} for near in rea_adj]
-        pro_adj = [{a for a in near if pro_elem[a] != 1} for near in pro_adj]
+        heavy_atoms = [p for p in range(n) if pro_elem[p] != 1]
+        heavy_rea_adj = [{a for a in near if rea_elem[a] != 1} for near in rea_adj_full]
+        heavy_pro_adj = [{a for a in near if pro_elem[a] != 1} for near in pro_adj_full]
+        folded_counts = ([len(h) for h in rea_h_raw], [len(h) for h in pro_h_raw])
     else:
-        atoms, rea_h, pro_h = list(range(n)), [[] for _ in range(n)], [[] for _ in range(n)]
-    rea_count, pro_count = [len(h) for h in rea_h], [len(h) for h in pro_h]
+        heavy_atoms, heavy_rea_adj, heavy_pro_adj = list(range(n)), rea_adj_full, pro_adj_full
+        folded_counts = ([0] * n, [0] * n)
 
     rea_bonds = bond_set(rea)
     spent = [0]  # one search budget across every pass and release
 
-    def tied(anchors, ceiling):
-        """Every distinct mechanism changing the fewest bonds, with the anchors fixed.
+    def tied(anchors, ceiling, *, min_cost=0, use_fold=fold, extra=None):
+        """Every distinct mechanism changing the fewest bonds (>= `min_cost`), with the anchors fixed.
 
         A known `ceiling` (a mapping exists changing that many) replaces the ladder with one pass under it.
+        `extra` supplies known mechanisms at cost `extra_cost` (e.g. 4-edit pure H-swaps on a 0-edit heavy
+        isomorphism) so the heavy search caps itself there and merges ties.
         """
+        if use_fold:
+            atoms, rea_adj, pro_adj = heavy_atoms, heavy_rea_adj, heavy_pro_adj
+            rea_h, pro_h = rea_h_raw, pro_h_raw
+            rea_count, pro_count = folded_counts
+        else:
+            atoms, rea_adj, pro_adj = list(range(n)), rea_adj_full, pro_adj_full
+            rea_h, pro_h = [[] for _ in range(n)], [[] for _ in range(n)]
+            rea_count, pro_count = [0] * n, [0] * n
+
         fixed = [[anchors[p][0]] if p in anchors else candidates[p] for p in range(n)]
         # Nearest the anchors first, so each atom placed has a placed neighbour and a wrong pick costs a bond;
         # the rest by rarity.
@@ -363,35 +455,65 @@ def map_reaction(
             symmetry=_symmetry(pro, pro_adj, pro_count, rea, rea_adj, rea_count, fixed, order),
             spent=spent,
             costs=costs,
+            min_cost=min_cost,
         )
         # Pass 1: the fewest bonds any mapping can change. Pass 2: every mapping that achieves it.
+        extra_cost = len(extra[0].changing) if extra else None
+        if ceiling is not None:
+            optimum = search(bound=ceiling + 1, collect=False)
+        elif extra_cost is not None:
+            optimum = _optimum(search, lower, min_cost=min_cost, upper=extra_cost, allow_none=True)
+        else:
+            optimum = _optimum(search, lower, min_cost=min_cost)
+
         seen, mechanisms = set(), []
-        optimum = _optimum(search, lower) if ceiling is None else search(bound=ceiling + 1, collect=False)
-        for heavy in search(bound=optimum, collect=True):
-            for m in _with_hydrogens(heavy, rea_h, pro_h):
-                pro_bonds = bond_set(pro, order=m)
-                forming, breaking = frozenset(pro_bonds - rea_bonds), frozenset(rea_bonds - pro_bonds)
-                if (forming, breaking) not in seen:
-                    seen.add((forming, breaking))
-                    mechanisms.append(Mechanism(list(m), forming, breaking))
+        if optimum is not None and (extra_cost is None or optimum <= extra_cost):
+            for heavy in search(bound=optimum, collect=True):
+                for m in _with_hydrogens(heavy, rea_h, pro_h):
+                    pro_bonds = bond_set(pro, order=m)
+                    forming, breaking = frozenset(pro_bonds - rea_bonds), frozenset(rea_bonds - pro_bonds)
+                    if (forming, breaking) not in seen:
+                        seen.add((forming, breaking))
+                        mechanisms.append(Mechanism(list(m), forming, breaking))
+        if extra and (optimum is None or optimum == extra_cost):
+            for mech in extra:
+                pair_key = (mech.forming, mech.breaking)
+                if pair_key not in seen:
+                    seen.add(pair_key)
+                    mechanisms.append(mech)
         return mechanisms
 
     # An anchor fixed at radius d has no changed bond within d - 1 bonds, or its surroundings would have
     # differed; one that does was wrong, so it is released and the search rerun, bounded by the mapping just
     # found. Named bonds were applied before anchoring and do not count; pins (radius 0) are never released.
-    anchors = _anchors(rea, pro, pins, breaking_bonds, forming_bonds, (rea_count, pro_count) if fold else None)
+    anchors = _anchors(rea, pro, pins, breaking_bonds, forming_bonds, folded_counts if fold else None)
     kept, ceiling = dict(anchors), None
     try:
         while True:
             mechanisms = tied(kept, ceiling)
             changed = [a for mech in mechanisms for pair in mech.changing - named for a in pair]
-            near = _distances(_adjacency(rea), changed)
+            near = _distances(rea_adj_full, changed)
             doubtful = [p for p, (r, radius) in kept.items() if near.get(r, n) < radius]
             if not doubtful:
                 break
             ceiling = len(mechanisms[0].changing)
             for p in doubtful:
                 del kept[p]
+
+        # When the global optimum has fewer than `min_edits` changes (e.g. 0-edit graph isomorphism with
+        # min_edits=1), anchors lock onto that cheaper mapping, so re-search with only user pins fixed.
+        # For isomorphic endpoints with folded terminal H and min_edits <= 2, any 0-edit heavy mapping
+        # can achieve at least 4 edits via a 2-H swap (`_hydrogen_swaps`), while folded heavy search finds
+        # every heavy/H-count change >= min_edits; larger min_edits or non-zero opt0 unfold H so +2 proton
+        # relays and arbitrary H-cycles are explored directly.
+        opt0 = len(mechanisms[0].changing)
+        if opt0 < min_edits:
+            pinned = {p: (r, 0) for p, r in pins.items()}
+            if fold and opt0 == 0 and min_edits <= 2:
+                swaps = _hydrogen_swaps(rea, pro, rea_bonds, rea_h_raw, mechanisms[0].mapping, deduplicate=not pins)
+                mechanisms = tied(pinned, None, min_cost=min_edits, use_fold=True, extra=swaps or None)
+            else:
+                mechanisms = tied(pinned, None, min_cost=min_edits, use_fold=False)
     except _ExhaustedError:
         raise ValueError(
             "Could not map these reactants onto these products within the search "
@@ -399,19 +521,36 @@ def map_reaction(
             "forming_bonds/breaking_bonds, and the search will respect them."
         ) from None
 
-    mechanisms.sort(key=_rank(rea, rea_bonds))
+    if len(mechanisms) > 1:
+        mechanisms.sort(key=_rank(rea, pro, rea_bonds))
     return mechanisms[0], mechanisms
 
 
-def _rank(rea, rea_bonds):
+def _haptic_contacts(mol):
+    """Collect metal contacts belonging to a shared face, independent of metal bond notation."""
+    contacts = set()
+    metals = set(metal_indices(mol))
+    for metal in metals:
+        donors = [a.GetIdx() for a in mol.GetAtomWithIdx(metal).GetNeighbors() if a.GetIdx() not in metals]
+        for site in haptic_sites(mol, donors):
+            if len(site) > 1:
+                contacts.update(tuple(sorted((metal, donor))) for donor in site)
+    return contacts
+
+
+def _rank(rea, pro, rea_bonds):
     """Sort key for tied mechanisms, best first.
 
-    A pericyclic shift first: a six-atom array with no hydrogen moving and pi electrons at two or more of
-    its ends (Claisen, Cope, Diels-Alder; not a proton relay closing six atoms). Then the fewest heavy atoms
-    touched, the most hydrogen bonds changed, the most changes at pi atoms, and hydrogen polarity; sorted
-    bonds make the last tie-break deterministic. Bond orders only break ties, never decide what is minimal.
-    Chosen on the Golden set and checked on Jaworski et al.'s (2019): 69% and 68% of curated mechanisms come
-    first among ties, against 44%.
+    Prefers the fewest edits outside haptic faces (including individual metal-ligand bonds), a single
+    concerted reacting centre (counting closed 5- and 6-membered simple cycles as concerted), then a
+    six-electron pericyclic or group-transfer array: a six-atom simple cycle of at most three changing bonds
+    with at least one pi atom (Claisen, Cope, Diels-Alder, ene/retro-ene, aldol, [1,5]-H shift; not a
+    four-bond ester alkyl-cleavage or proton-relay loop). Then the fewest heavy atoms touched, the most
+    hydrogen bonds changed, the most changes at pi atoms, hydrogen polarity, closed 6- then 5-membered
+    rings, and involving more reactant fragments on remaining ties; sorted bonds make the last tie-break
+    deterministic. Bond orders only break ties, never decide what is minimal. The core organic order was
+    chosen on the Golden set and checked on Jaworski et al.'s (2019): 69% and 68% of curated mechanisms
+    come first among ties, against 44%.
     """
     elem = [atom.GetAtomicNum() for atom in rea.GetAtoms()]
     chi = [_PAULING[z] if z < len(_PAULING) else None for z in elem]  # None: no Pauling value (He, Ne, Ar)
@@ -421,6 +560,28 @@ def _rank(rea, rea_bonds):
         if bond.GetBondTypeAsDouble() > 1
         for a in (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
     }
+    fragment_of = {atom: group for group, members in enumerate(Chem.GetMolFrags(rea)) for atom in members}
+
+    reactant_faces = _haptic_contacts(rea)
+    product_faces = _haptic_contacts(pro)
+
+    def components(edges):
+        neighbours: dict[int, list[int]] = {}
+        for first, second in edges:
+            neighbours.setdefault(first, []).append(second)
+            neighbours.setdefault(second, []).append(first)
+        seen, total = set(), 0
+        for start in neighbours:
+            if start in seen:
+                continue
+            total += 1
+            stack = [start]
+            while stack:
+                atom = stack.pop()
+                if atom not in seen:
+                    seen.add(atom)
+                    stack.extend(neighbours[atom])
+        return total
 
     def polarity(mech):
         # A hydride moves to carbon and a proton to oxygen, not the reverse: each moving hydrogen's new
@@ -438,16 +599,28 @@ def _rank(rea, rea_bonds):
         return round(sum(gaps), 3)  # rounded so equal gaps tie, whatever order they were summed in
 
     def key(mech):
+        edges = (*mech.forming, *mech.breaking)
+        touched = len({fragment_of[a] for pair in edges for a in pair})
+        ring = _pericyclic_array(mech, rea_bonds)
+        concerted = 1 if ring in (5, 6) else components(edges)
+        # A retained contact that becomes a single donor gains a sigma bond, and vice versa.
+        mapped_faces = {tuple(sorted((mech.mapping[i], mech.mapping[j]))) for i, j in product_faces}
+        ordinary_edits = len(mech.changing ^ reactant_faces ^ mapped_faces)
         heavy = {a for pair in mech.changing for a in pair if elem[a] != 1}
         h_bonds = sum(1 for i, j in mech.changing if elem[i] == 1 or elem[j] == 1)
         at_pi = sum(1 for pair in mech.changing for a in pair if a in unsaturated and elem[a] != 1)
-        pericyclic = h_bonds == 0 and at_pi >= 2 and _pericyclic_array(mech, rea_bonds) == _HUCKEL_ARRAY
+        pericyclic = ring == _HUCKEL_ARRAY and len(mech.changing) <= _PERICYCLIC_MAX_EDITS and at_pi >= 1
+        ring_tier = 0 if ring == 6 else (1 if ring == 5 else 2)
         return (
+            ordinary_edits,
+            concerted,
             not pericyclic,
             len(heavy),
             -h_bonds,
             -at_pi,
             polarity(mech),
+            ring_tier,
+            -touched,
             sorted(mech.forming),
             sorted(mech.breaking),
         )
@@ -504,16 +677,33 @@ def _assignment_bound(matrix):
     return best
 
 
-def _optimum(search, lower=0.0):
-    """The fewest bonds any mapping changes, found by raising a ceiling from just above `lower`.
+def _optimum(search, lower=0.0, *, min_cost=0, upper=_MAX_CHANGING, allow_none=False):
+    """The fewest bonds (>= `min_cost`) any mapping changes, raising a ceiling from just above `lower`.
 
     A ceiling of k prunes any partial mapping that has already changed k bonds; reactions change few, so a
     low ceiling prunes hard near the root, where the search's own bounds say little.
     """
-    for bound in range(math.ceil(lower - 1e-9) + 1, _MAX_CHANGING + 2):
+    if min_cost > _MAX_CHANGING:
+        if allow_none:
+            return None
+        raise ValueError(
+            f"min_edits={min_cost} exceeds the search ceiling of {_MAX_CHANGING} changed bonds; "
+            "pass a smaller min_edits, map the atoms in the SMILES, or pass forming_bonds/breaking_bonds."
+        )
+    start = max(min_cost, math.ceil(lower - 1e-9)) + 1
+    for bound in range(start, min(upper, _MAX_CHANGING) + 2):
         cost = search(bound=bound, collect=False)
         if cost < bound:
             return cost
+    if allow_none:
+        return None
+    if min_cost:
+        raise ValueError(
+            f"No mapping between these reactants and products changes between {min_cost} and "
+            f"{_MAX_CHANGING} bonds, so this does not look like one reaction step. "
+            "Check that the product really is the product; if it is, map the atoms "
+            "you care about in the SMILES, or pass forming_bonds/breaking_bonds."
+        )
     raise ValueError(
         f"No mapping between these reactants and products changes fewer than "
         f"{_MAX_CHANGING} bonds, so this does not look like one reaction step. "
@@ -536,6 +726,7 @@ def _search(
     costs,
     bound,
     collect,
+    min_cost=0,
 ):
     """Branch-and-bound over element-preserving bijections of the atoms in `order`, never exceeding `bound`.
 
@@ -591,6 +782,8 @@ def _search(
                 return
 
         if depth == len(order):
+            if cost < min_cost:
+                return
             if collect:
                 found.append(list(mapping))
             elif cost < best:
@@ -1277,12 +1470,15 @@ def map_smiles(
     hydrogens: bool = False,
     strict: bool = True,
     mechanism: int | None = None,
+    *,
+    min_edits: int = 0,
 ) -> str:
     """Return atom-mapped reaction SMILES for a selected mechanism.
 
     hydrogens=True prints explicit mapped H atoms. strict=True requires an explicit mechanism
-    selection for ambiguous reactions; strict=False accepts the first ranked choice."""
-    rea, pro, chosen, distinct = _analyse(reaction)
+    selection for ambiguous reactions; strict=False accepts the first ranked choice.
+    `min_edits` sets the fewest bond changes a mapping may make (`min_edits=1` skips 0-edit isomorphisms)."""
+    rea, pro, chosen, distinct = _analyse(reaction, min_edits=min_edits)
     if mechanism is not None and (isinstance(mechanism, bool) or not isinstance(mechanism, Integral) or mechanism < 0):
         raise ValueError("mechanism must be a non-negative integer selection")
     if mechanism is None and strict and len(distinct) > 1:
@@ -1303,7 +1499,7 @@ def map_smiles(
     return smiles
 
 
-def _analyse(reaction):
+def _analyse(reaction, *, min_edits=0):
     """Parse and enumerate unconstrained mapping choices once.
 
     Return reactant, product, chosen mechanism and distinct mechanisms.
@@ -1318,7 +1514,7 @@ def _analyse(reaction):
     reactant_smiles, product_smiles = split
     rea = _from_smiles(reactant_smiles, "reactants")
     pro = _from_smiles(product_smiles, "products")
-    chosen, tied = map_reaction(rea, pro)
+    chosen, tied = map_reaction(rea, pro, min_edits=min_edits)
     return rea, pro, chosen, distinct_mechanisms(rea, tied)
 
 
@@ -1375,12 +1571,14 @@ def mechanisms(
     charge: int | None = None,
     relay: str | None = None,
     relay_map: int | list[int] | tuple[int, ...] | None = None,
+    min_edits: int = 0,
 ) -> list[dict[str, Any]]:
     """List mapped mechanisms with forming/breaking pairs and readable bond labels.
 
     Returned pairs use the canonical reactant order in the mapped SMILES, including explicit H.
     `add_relay` adds molecules on both sides; `relay` selects existing unchanged components;
-    `relay_map` selects existing mapped protic atoms in relay-chain order."""
+    `relay_map` selects existing mapped protic atoms in relay-chain order. `min_edits` sets the
+    fewest bond changes a mapping may make (`min_edits=1` skips 0-edit isomorphisms)."""
     return [
         _report(
             rea,
@@ -1389,12 +1587,44 @@ def mechanisms(
             preserve_maps=relay is not None or relay_map is not None,
         )
         for rea, pro, mech in _mechanism_mols(
-            reaction, product, add_relay, charge=charge, relay=relay, relay_map=relay_map
+            reaction, product, add_relay, charge=charge, relay=relay, relay_map=relay_map, min_edits=min_edits
         )
     ]
 
 
-def _mechanism_mols(reaction, product=None, add_relay=None, *, charge=None, relay=None, relay_map=None):
+def _log_untouched_protic_relays(rea, pro, mech):
+    """Log an info hint when a proton-transfer mapping leaves an unchanged protic component untouched."""
+    if not logger.isEnabledFor(logging.INFO):
+        return
+    frags = [set(frag) for frag in Chem.GetMolFrags(rea)]
+    if len(frags) < 2 or not _proton_transfers(rea, pro, mech.mapping):
+        return
+    active = {a for pair in mech.changing for a in pair}
+    untouched = []
+    for component in frags:
+        if component & active:
+            continue
+        if not any(
+            rea.GetAtomWithIdx(a).GetAtomicNum() in _PROTIC_HETEROATOMS
+            and any(n.GetAtomicNum() == 1 for n in rea.GetAtomWithIdx(a).GetNeighbors())
+            for a in component
+        ):
+            continue
+        if _changed(rea, pro, mech.mapping, component) is not None:
+            continue
+        raw = _component_smiles(rea, component)
+        parsed = Chem.MolFromSmiles(raw)
+        untouched.append(Chem.MolToSmiles(parsed, canonical=True) if parsed is not None else raw)
+    if untouched:
+        counts = Counter(untouched)
+        labels = [".".join([smi] * count) for smi, count in sorted(counts.items())]
+        logger.info(
+            "Untouched protic component(s) %s beside a proton transfer; pass relay= to route through them.",
+            ", ".join(labels),
+        )
+
+
+def _mechanism_mols(reaction, product=None, add_relay=None, *, charge=None, relay=None, relay_map=None, min_edits=0):
     """Yield endpoint graphs and distinct mechanisms for mapping and drawing.
 
     Two supplied endpoints are used as given; relays require reaction SMILES and are deduplicated by graph.
@@ -1421,7 +1651,7 @@ def _mechanism_mols(reaction, product=None, add_relay=None, *, charge=None, rela
             else:
                 endpoints.append(parse_smiles(source))
         rea, pro = endpoints
-        _, tied = map_reaction(rea, pro)
+        _, tied = map_reaction(rea, pro, min_edits=min_edits)
         for mech in distinct_mechanisms(rea, tied):
             yield rea, pro, mech
         return
@@ -1434,8 +1664,10 @@ def _mechanism_mols(reaction, product=None, add_relay=None, *, charge=None, rela
             "('CC(=O)OCC.O>>CC(=O)O.OCC')."
         )
 
-    rea, pro, _, distinct = _analyse(reaction)
+    rea, pro, _, distinct = _analyse(reaction, min_edits=min_edits)
     if not routes:
+        if distinct:
+            _log_untouched_protic_relays(rea, pro, distinct[0])
         for mech in distinct:
             yield rea, pro, mech
         return
