@@ -19,7 +19,7 @@ dependencies = [
     "tblite>=0.7.0",
     "pillow",
     "threadpoolctl>=3.0",
-    "rxembed @ git+https://github.com/aligfellow/rxembed",
+    "rxembed @ git+https://github.com/jensengroup/rxembed",
     "xyzgraph>=1.6.19",
 ]
 classifiers = [
