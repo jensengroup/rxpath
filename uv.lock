@@ -1451,7 +1451,7 @@ wheels = [
 [[package]]
 name = "rxembed"
 version = "0.2.1"
-source = { git = "https://github.com/aligfellow/rxembed#d414aa0b137f546d7df2e6b5d79e9cd682cba533" }
+source = { git = "https://github.com/jensengroup/rxembed#d4dabb50de3db42e2ecb7eba1240040967974243" }
 dependencies = [
     { name = "networkx" },
     { name = "numpy" },
@@ -1502,7 +1502,7 @@ requires-dist = [
     { name = "pillow" },
     { name = "plotprofile", marker = "extra == 'viz'", specifier = ">=2.0.0" },
     { name = "rdkit", specifier = ">=2026.9.1" },
-    { name = "rxembed", git = "https://github.com/aligfellow/rxembed" },
+    { name = "rxembed", git = "https://github.com/jensengroup/rxembed" },
     { name = "tblite", specifier = ">=0.7.0" },
     { name = "threadpoolctl", specifier = ">=3.0" },
     { name = "xyzgraph", specifier = ">=1.6.19" },
