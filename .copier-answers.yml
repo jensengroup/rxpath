@@ -5,7 +5,7 @@ author: Alister S. Goodfellow
 check_magic_numbers: false
 ci_python_version: '3.14'
 description: VeloxChem-derived reaction mapping and force-field TS guesses
-github_user: aligfellow
+github_user: jensengroup
 include_citation: false
 include_cli: true
 package_name: rxpath

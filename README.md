@@ -2,6 +2,13 @@
 
 Reaction mapping and force-field TS guesses, adapted from VeloxChem, with rxembed geometry construction for organic and metal reactions.
 
+[![License](https://img.shields.io/github/license/jensengroup/rxpath)](https://github.com/jensengroup/rxpath/blob/main/LICENSE)
+[![Powered by: uv](https://img.shields.io/badge/-uv-purple)](https://docs.astral.sh/uv)
+[![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
+[![Typing: ty](https://img.shields.io/badge/typing-ty-EFC621.svg)](https://github.com/astral-sh/ty)
+[![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/jensengroup/rxpath/ci.yml?branch=main&logo=github-actions)](https://github.com/jensengroup/rxpath/actions)
+[![Codecov](https://img.shields.io/codecov/c/github/jensengroup/rxpath)](https://codecov.io/gh/jensengroup/rxpath)
+
 ## Install
 
 From a checkout:
@@ -39,7 +46,16 @@ Scoring returns new paths and leaves the FF ones as they were. Each scored path 
 
 These are candidate geometries: a numerical peak verifies neither continuity nor a saddle point. `guess.to_atoms()` and `path.to_atoms()` hand off to ASE.
 
+<<<<<<< before updating
 ## Settings
+=======
+```bash
+git clone https://github.com/jensengroup/rxpath.git
+cd rxpath
+just setup   # install dev dependencies
+just check   # lint + type-check + tests
+```
+>>>>>>> after updating
 
 Set options on the guesser, in its constructor or before the next call:
 
